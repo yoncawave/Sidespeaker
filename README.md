@@ -139,7 +139,7 @@ Choose **Fast** or **Normal** in the iPhone app. Fast is the default and uses th
 |---|---|---|
 | `SidePort` | 5000 | Port the app listens on. |
 | `SidePrebufferMs` | 30 | Fast: audio queued before playback starts (screen on). |
-| `SideMaxBufferMs` | 60 | Fast: maximum queue before playback resyncs to newer audio (screen on). |
+| `SideMaxBufferMs` | 60 | Fast: maximum queue before the receiver drops excess incoming audio (screen on). |
 | `SideBgPrebufferMs` | `SidePrebufferMs` | Fast: optional prebuffer override while in the background or locked. |
 | `SideBgMaxBufferMs` | `SideMaxBufferMs` | Fast: optional maximum queue override while in the background or locked. |
 | `SideTimeoutMs` | 3000 | Disconnect if no data arrives for this long. |
