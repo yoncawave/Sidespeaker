@@ -12,6 +12,12 @@ enum LatencyMode: String {
 final class Receiver: ObservableObject {
     @Published var status = "Starting"
 
+    private static let gapTimeFormat: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        return formatter
+    }()
+
     private let queue = DispatchQueue(label: "sidespeaker.rx", qos: .userInteractive)
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
@@ -26,7 +32,9 @@ final class Receiver: ObservableObject {
     private var underruns = 0
     private var overflows = 0
     private var lastPCMAt: UInt64?
-    private var maxInputGapMs = 0
+    private var queueChecks = 0
+    private var lastPCMQueueChecks = 0
+    private var maxInputGap: (durationMs: Int, queueChecks: Int, endedAt: Date)?
     private var rebufferStartedAt: UInt64?
     private var underrunInputGapMs: Int?
     private var rebufferMs: Int?
@@ -37,6 +45,7 @@ final class Receiver: ObservableObject {
     private var generation = 0
     private var started = false
     private var lastDataAt = DispatchTime.now().uptimeNanoseconds
+    private var lastStatusAt: UInt64 = 0
     private var timer: DispatchSourceTimer?
     private let timeoutMs: Int
     private let port: UInt16
@@ -94,10 +103,14 @@ final class Receiver: ObservableObject {
             l.start(queue: queue)
             listener = l
             let t = DispatchSource.makeTimerSource(queue: queue)
-            t.schedule(deadline: .now() + 0.5, repeating: 0.5)
+            // Count these checks on the same queue that receives and schedules PCM.
+            t.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100), leeway: .milliseconds(10))
             t.setEventHandler { [weak self] in
                 guard let self = self, self.conn != nil else { return }
+                self.queueChecks += 1
                 let now = DispatchTime.now().uptimeNanoseconds
+                guard self.milliseconds(from: self.lastStatusAt, to: now) >= 500 else { return }
+                self.lastStatusAt = now
                 if self.milliseconds(from: self.lastDataAt, to: now) > self.timeoutMs { self.teardown(); return }
                 if self.fmt != nil {
                     let ms = self.queuedFrames * 1000 / max(1, self.rateHz)
@@ -106,15 +119,18 @@ final class Receiver: ObservableObject {
                     let outputMs = Int((session.outputLatency * 1000).rounded())
                     let queueStatus = "buffer \(ms) ms · underruns \(self.underruns) · overflows \(self.overflows)"
                     let routeStatus = "\(route) · I/O \(ioMs) ms · output \(outputMs) ms"
-                    let inputStatus = "Max input gap \(self.maxInputGapMs) ms"
                     var detail = ""
+                    if let gap = self.maxInputGap {
+                        let time = Self.gapTimeFormat.string(from: gap.endedAt)
+                        detail = "\nMax input gap \(gap.durationMs) ms · \(time)\nQueue checks during max gap \(gap.queueChecks)"
+                    }
                     if let gap = self.underrunInputGapMs {
-                        detail = "\nLast underrun input gap \(gap) ms"
+                        detail += "\nLast underrun input gap \(gap) ms"
                         if let rebuffer = self.rebufferMs {
                             detail += " · restart \(rebuffer) ms"
                         }
                     }
-                    self.setStatus("Streaming \(self.rateHz) Hz\n\(queueStatus)\n\(routeStatus)\n\(inputStatus)\(detail)")
+                    self.setStatus("Streaming \(self.rateHz) Hz\n\(queueStatus)\n\(routeStatus)\(detail)")
                 }
             }
             t.resume()
@@ -146,10 +162,13 @@ final class Receiver: ObservableObject {
         teardown()
         conn = c
         lastDataAt = DispatchTime.now().uptimeNanoseconds
+        lastStatusAt = lastDataAt
         underruns = 0
         overflows = 0
         lastPCMAt = nil
-        maxInputGapMs = 0
+        queueChecks = 0
+        lastPCMQueueChecks = 0
+        maxInputGap = nil
         underrunInputGapMs = nil
         rebufferMs = nil
         c.start(queue: queue)
@@ -180,12 +199,15 @@ final class Receiver: ObservableObject {
     private func recordPCMArrival(_ receivedAt: UInt64) {
         if let previous = lastPCMAt {
             let gap = milliseconds(from: previous, to: receivedAt)
-            maxInputGapMs = max(maxInputGapMs, gap)
+            if gap > (maxInputGap?.durationMs ?? 0) {
+                maxInputGap = (gap, queueChecks - lastPCMQueueChecks, Date())
+            }
             if let underrunAt = rebufferStartedAt, previous <= underrunAt {
                 underrunInputGapMs = gap
             }
         }
         lastPCMAt = receivedAt
+        lastPCMQueueChecks = queueChecks
     }
 
     private func process(receivedAt: UInt64) {
