@@ -200,6 +200,7 @@ public:
         }
         mode_ = c.getString("transport", "auto");
         if (mode_ == "auto" || mode_ == "ios") transports_.push_back(makeUsbmuxd(c));
+        if (mode_ == "ios_direct") transports_.push_back(makeDirectIos(c));
         if (mode_ == "auto" || mode_ == "android") transports_.push_back(makeAdb(c));
         std::lock_guard<std::mutex> lk(mu_);
         path_ = settingsPath();
@@ -208,7 +209,7 @@ public:
 
     void run() {
         if (transports_.empty()) {
-            setStatus(TrayState::Error, "unknown transport '" + mode_ + "' (use auto, ios or android)");
+            setStatus(TrayState::Error, "unknown transport '" + mode_ + "' (use auto, ios, ios_direct or android)");
             return;
         }
         WSADATA w;

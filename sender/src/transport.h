@@ -23,4 +23,5 @@ public:
 };
 
 std::unique_ptr<Transport> makeUsbmuxd(const Config& cfg);
+std::unique_ptr<Transport> makeDirectIos(const Config& cfg);
 std::unique_ptr<Transport> makeAdb(const Config& cfg);

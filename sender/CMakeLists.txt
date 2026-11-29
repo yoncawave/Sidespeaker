@@ -7,6 +7,7 @@ add_executable(sidespeaker WIN32
     src/config.cpp
     src/net.cpp
     src/usbmuxd.cpp
+    src/direct_ios.cpp
     src/adb.cpp
 )
 

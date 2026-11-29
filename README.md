@@ -13,7 +13,7 @@ Version 2.0 works with several phones at once, iPhones and Android phones mixed.
 ## How it works
 
 - **PC sender (`sender/`):** captures system audio (WASAPI loopback on Windows), finds every phone plugged in, and sends each selected phone its own raw 16-bit PCM stream. A short header (sample rate and channel count) comes first. In surround mode a mixer works out what each phone plays from where it sits.
-  - **iPhone:** through the Apple usbmuxd service that ships with iTunes and the Apple Devices app.
+  - **iPhone:** through the Apple usbmuxd service that ships with iTunes and the Apple Devices app. If USB Personal Hotspot is active, `ios_direct` can send audio to the iPhone over the USB Ethernet adapter.
   - **Android:** through `adb forward`, which tunnels a port on the PC to a port on the phone.
 - **iPhone app (`ios/`):** a SwiftUI app that listens on a TCP port and plays the stream with AVAudioEngine. Built on GitHub Actions, so no Mac is needed.
 - **Android app (`android/`):** a Kotlin app with a foreground service that plays the stream with AudioTrack, so it keeps playing with the screen off. Built on GitHub Actions.
@@ -122,8 +122,10 @@ Phones are not synchronised with each other beyond the shared stream. Each app h
 
 | Key | Default | Meaning |
 |---|---|---|
-| `transport` | auto | `auto`, `ios`, or `android`. Auto lists both kinds of phone. |
+| `transport` | auto | `auto`, `ios`, `ios_direct`, or `android`. Auto lists both kinds of phone. |
 | `port` | 5000 | Phone port to connect to. Must match the app. |
+| `ios_host` | | iPhone IPv4 address for `ios_direct`. For USB Personal Hotspot, use the gateway shown for the Apple Mobile Device Ethernet adapter. |
+| `ios_bind` | | Optional Windows IPv4 address on the adapter to use for `ios_direct`. |
 | `poll_ms` | 5 | How often the capture buffer is checked. |
 | `retry_ms` | 1000 | Delay between connection attempts. |
 | `fill_ms` | 10 | Smallest chunk of silence sent to keep the stream continuous. |
