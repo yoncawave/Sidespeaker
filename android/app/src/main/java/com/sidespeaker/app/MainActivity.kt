@@ -101,7 +101,7 @@ class MainActivity : Activity() {
             addView(title)
             addView(statusView)
             addView(label, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            addView(modes)
+            addView(modes, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             addView(description, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
         setContentView(ScrollView(this).apply {
