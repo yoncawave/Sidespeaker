@@ -22,16 +22,42 @@
 namespace {
 
 using Clock = std::chrono::steady_clock;
+using Milliseconds = std::chrono::milliseconds;
 
 constexpr double kPi = 3.14159265358979323846;
+constexpr Milliseconds kDiagnosticGap(60);
 
 void sleepMs(int ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 
+class TimingLog {
+public:
+    bool open(const std::string& path) {
+        if (path.empty()) return false;
+        file_.open(path, std::ios::app);
+        return file_.is_open();
+    }
+
+    void write(const char* event, unsigned linkId, Milliseconds gap = {},
+               Milliseconds sendTime = {}, size_t bytes = 0) {
+        auto now = std::chrono::system_clock::now().time_since_epoch();
+        auto timestamp = std::chrono::duration_cast<Milliseconds>(now);
+        std::lock_guard<std::mutex> lock(mu_);
+        file_ << timestamp.count() << ',' << event << ',' << linkId << ','
+              << gap.count() << ',' << sendTime.count() << ',' << bytes << std::endl;
+    }
+
+private:
+    std::mutex mu_;
+    std::ofstream file_;
+};
+
 class Link {
 public:
-    Link(sock_t s, int outCh, uint32_t rate) : s_(s), outCh_(outCh), rate_(rate), cap_((size_t)rate * outCh) {
+    Link(sock_t s, int outCh, uint32_t rate, TimingLog* timingLog, unsigned id)
+        : s_(s), outCh_(outCh), rate_(rate), cap_((size_t)rate * outCh),
+          timingLog_(timingLog), id_(id) {
         th_ = std::thread([this] { run(); });
     }
 
@@ -46,9 +72,11 @@ public:
 
     void push(std::vector<char>&& b) {
         if (dead_.load()) return;
+        size_t droppedBytes = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (bytes_ + b.size() > cap_) {
+                droppedBytes = bytes_;
                 q_.clear();
                 bytes_ = 0;
             }
@@ -56,6 +84,15 @@ public:
             q_.push_back(std::move(b));
         }
         cv_.notify_one();
+        if (timingLog_) {
+            auto now = Clock::now();
+            if (lastEnqueue_ != Clock::time_point{}) {
+                auto gap = std::chrono::duration_cast<Milliseconds>(now - lastEnqueue_);
+                if (gap >= kDiagnosticGap) timingLog_->write("enqueue_gap", id_, gap);
+            }
+            lastEnqueue_ = now;
+            if (droppedBytes) timingLog_->write("queue_clear", id_, {}, {}, droppedBytes);
+        }
     }
 
     void stop() {
@@ -76,6 +113,8 @@ public:
 
 private:
     void run() {
+        Clock::time_point lastSend;
+        if (timingLog_) timingLog_->write("link_open", id_);
         for (;;) {
             std::vector<char> b;
             {
@@ -86,15 +125,31 @@ private:
                 q_.pop_front();
                 bytes_ -= b.size();
             }
-            if (!sendAll(s_, b.data(), (int)b.size())) break;
+            auto started = timingLog_ ? Clock::now() : Clock::time_point{};
+            bool sent = sendAll(s_, b.data(), (int)b.size());
+            if (timingLog_) {
+                auto finished = Clock::now();
+                auto duration = std::chrono::duration_cast<Milliseconds>(finished - started);
+                auto gap = lastSend == Clock::time_point{} ? Milliseconds{} :
+                    std::chrono::duration_cast<Milliseconds>(finished - lastSend);
+                if (!sent || gap >= kDiagnosticGap || duration >= kDiagnosticGap) {
+                    timingLog_->write(sent ? "send_gap" : "send_failed", id_, gap, duration, b.size());
+                }
+                lastSend = finished;
+            }
+            if (!sent) break;
         }
         dead_ = true;
+        if (timingLog_) timingLog_->write("link_close", id_);
     }
 
     sock_t s_;
     int outCh_;
     uint32_t rate_;
     size_t cap_;
+    TimingLog* timingLog_;
+    unsigned id_;
+    Clock::time_point lastEnqueue_;
     size_t bytes_ = 0;
     bool stopped_ = false;
     std::atomic<bool> dead_{ false };
@@ -139,6 +194,10 @@ public:
         retryMs_ = std::max(100, c.getInt("retry_ms", 1000));
         pollMs_ = std::max(1, c.getInt("poll_ms", 5));
         fillMs_ = std::max(1, c.getInt("fill_ms", 10));
+        if (timingLog_.open(c.getString("diagnostic_log", ""))) {
+            timingEnabled_ = true;
+            timingLog_.write("sender_started", 0);
+        }
         mode_ = c.getString("transport", "auto");
         if (mode_ == "auto" || mode_ == "ios") transports_.push_back(makeUsbmuxd(c));
         if (mode_ == "auto" || mode_ == "android") transports_.push_back(makeAdb(c));
@@ -394,7 +453,8 @@ private:
                 setsockopt(sk, IPPROTO_TCP, TCP_NODELAY, (const char*)&nd, sizeof nd);
                 uint32_t hdr[2] = { j.rate, (uint32_t)j.outCh };
                 if (sendAll(sk, hdr, 8)) {
-                    link = std::make_shared<Link>(sk, j.outCh, j.rate);
+                    auto* log = timingEnabled_ && j.f.kind == "iPhone" ? &timingLog_ : nullptr;
+                    link = std::make_shared<Link>(sk, j.outCh, j.rate, log, ++nextLinkId_);
                 } else {
                     closeSock(sk);
                     why = "Connection lost";
@@ -637,6 +697,9 @@ private:
     int retryMs_ = 1000;
     int pollMs_ = 5;
     int fillMs_ = 10;
+    TimingLog timingLog_;
+    bool timingEnabled_ = false;
+    unsigned nextLinkId_ = 0;
     std::atomic<int> streaming_{ 0 };
 };
 
