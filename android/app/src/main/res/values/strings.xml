@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="latency_mode">Latency mode</string>
+    <string name="mode_normal">Normal</string>
+    <string name="mode_fast">Fast</string>
+    <string name="mode_normal_description">Keeps more audio queued.</string>
+    <string name="mode_fast_description">Uses a smaller playback buffer.</string>
+</resources>

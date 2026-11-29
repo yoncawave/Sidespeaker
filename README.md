@@ -146,13 +146,15 @@ Choose **Fast** or **Normal** in the iPhone app. Fast is the default and uses th
 
 ### Android (`android/app/src/main/res/values/config.xml`)
 
+Choose **Fast** or **Normal** in the Android app. Fast is the default and uses a 30 ms start buffer and a 60 ms queue limit. Normal uses the settings below. The app remembers the selected mode and keeps it when the screen locks.
+
 | Key | Default | Meaning |
 |---|---|---|
 | `port` | 5000 | Port the app listens on. |
-| `prebuffer_ms` | 80 | Audio queued before playback starts. |
-| `max_buffer_ms` | 250 | Maximum queue before audio is dropped. |
+| `prebuffer_ms` | 80 | Normal: audio queued before playback starts. |
+| `max_buffer_ms` | 250 | Normal: maximum queue before audio is dropped. |
 | `timeout_ms` | 3000 | Disconnect if no data arrives for this long. |
-| `track_buffer_mult` | 2 | Size of Android's own output buffer, as a multiple of the minimum. |
+| `track_buffer_mult` | 2 | Normal: Android output buffer size as a multiple of the minimum. |
 
 Phone settings take effect after a rebuild and reinstall.
 

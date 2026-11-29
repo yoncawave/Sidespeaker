@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -14,6 +15,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.Process
+import android.util.Log
 import java.io.IOException
 import java.io.InputStream
 import java.net.InetSocketAddress
@@ -22,33 +24,7 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-private class Ring(private val cap: Int) {
-    private val a = ShortArray(cap)
-    private var r = 0
-    private var w = 0
-    private var n = 0
-
-    @Synchronized
-    fun count(): Int = n
-
-    @Synchronized
-    fun put(src: ShortArray, len: Int) {
-        for (i in 0 until len) {
-            a[w] = src[i]
-            w = (w + 1) % cap
-        }
-        n += len
-    }
-
-    @Synchronized
-    fun take(dst: ShortArray, len: Int) {
-        for (i in 0 until len) {
-            dst[i] = a[r]
-            r = (r + 1) % cap
-        }
-        n -= len
-    }
-}
+private data class BufferProfile(val startSamples: Int, val maxSamples: Int, val trackFrames: Int)
 
 class AudioService : Service() {
     companion object {
@@ -66,6 +42,11 @@ class AudioService : Service() {
     private var maxBufferMs = 250
     private var timeoutMs = 3000
     private var trackMult = 2
+    @Volatile private var playbackMode = PlaybackMode.FAST
+    private lateinit var modePreferences: SharedPreferences
+    private val modeListener = SharedPreferences.OnSharedPreferenceChangeListener { preferences, key ->
+        if (key == PlaybackMode.KEY) playbackMode = PlaybackMode.read(preferences)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -83,6 +64,9 @@ class AudioService : Service() {
         maxBufferMs = resources.getInteger(R.integer.max_buffer_ms)
         timeoutMs = resources.getInteger(R.integer.timeout_ms)
         trackMult = resources.getInteger(R.integer.track_buffer_mult)
+        modePreferences = PlaybackMode.preferences(this)
+        modePreferences.registerOnSharedPreferenceChangeListener(modeListener)
+        playbackMode = PlaybackMode.read(modePreferences)
         running = true
         startInForeground()
         wake = (getSystemService(POWER_SERVICE) as PowerManager)
@@ -92,6 +76,7 @@ class AudioService : Service() {
     }
 
     override fun onDestroy() {
+        modePreferences.unregisterOnSharedPreferenceChangeListener(modeListener)
         running = false
         runCatching { server?.close() }
         synchronized(lock) {
@@ -165,6 +150,16 @@ class AudioService : Service() {
 
             val mask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
             val minBuf = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
+            if (minBuf <= 0) return
+            val frameBytes = 2 * ch
+            val minFrames = (minBuf + frameBytes - 1) / frameBytes
+            val normalStart = (rate * prebufferMs / 1000).coerceAtLeast(rate / 100) * ch
+            val normal = BufferProfile(normalStart, maxOf(normalStart, rate * maxBufferMs / 1000 * ch),
+                minFrames * trackMult.coerceAtLeast(1))
+            val fast = BufferProfile(rate * 30 / 1000 * ch, rate * 60 / 1000 * ch, minFrames)
+            val profiles = mapOf(PlaybackMode.NORMAL to normal, PlaybackMode.FAST to fast)
+            val initialMode = playbackMode
+            val profile = profiles.getValue(initialMode)
             val t = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -179,25 +174,32 @@ class AudioService : Service() {
                         .setChannelMask(mask)
                         .build()
                 )
-                .setBufferSizeInBytes(minBuf * trackMult)
+                .setBufferSizeInBytes(normal.trackFrames * frameBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build()
             track = t
+            t.setBufferSizeInFrames(profile.trackFrames)
             t.play()
 
-            val prebufS = rate * prebufferMs / 1000 * ch
-            val maxS = rate * maxBufferMs / 1000 * ch
-            val ring = Ring(maxS + 8192)
+            val ring = PcmQueue(maxOf(normal.maxSamples, fast.maxSamples), profile.maxSamples,
+                initialMode == PlaybackMode.FAST)
             status = "Connected, $rate Hz"
 
-            val at = Thread({ pump(s, t, ring, rate, ch, prebufS) }, "ss-audio")
+            val at = Thread({
+                try {
+                    pump(s, t, ring, rate, ch, initialMode, profiles)
+                } catch (e: Exception) {
+                    if (running && current === s && !s.isClosed) Log.w("Sidespeaker", "Playback stopped", e)
+                } finally {
+                    runCatching { s.close() }
+                }
+            }, "ss-audio")
             at.start()
             audio = at
 
             val buf = ByteArray(8192)
             val samples = ShortArray(buf.size / 2)
-            val frameBytes = 2 * ch
             var carry = 0
             while (running && current === s) {
                 val n = inp.read(buf, carry, buf.size - carry)
@@ -207,7 +209,7 @@ class AudioService : Service() {
                 if (use > 0) {
                     val cnt = use / 2
                     ByteBuffer.wrap(buf, 0, use).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(samples, 0, cnt)
-                    if (ring.count() + cnt <= maxS) ring.put(samples, cnt)
+                    ring.put(samples, cnt)
                 }
                 carry = total - use
                 if (carry > 0) System.arraycopy(buf, use, buf, 0, carry)
@@ -229,34 +231,50 @@ class AudioService : Service() {
         }
     }
 
-    private fun pump(s: Socket, t: AudioTrack, ring: Ring, rate: Int, ch: Int, prebufS: Int) {
+    private fun pump(s: Socket, t: AudioTrack, ring: PcmQueue, rate: Int, ch: Int,
+                     initialMode: PlaybackMode, profiles: Map<PlaybackMode, BufferProfile>) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val chunk = rate / 100 * ch
         val out = ShortArray(chunk)
+        var mode = initialMode
+        var profile = profiles.getValue(mode)
         var started = false
         var underruns = 0
         var lastStatus = 0L
-        while (running && current === s) {
-            val have = ring.count()
-            if (!started) {
-                if (have < prebufS) {
-                    Thread.sleep(2)
-                    continue
-                }
-                started = true
+        while (running && current === s && !s.isClosed) {
+            val selected = playbackMode
+            if (selected != mode) {
+                mode = selected
+                profile = profiles.getValue(mode)
+                t.pause()
+                t.flush()
+                t.setBufferSizeInFrames(profile.trackFrames)
+                ring.reset(profile.maxSamples, mode == PlaybackMode.FAST)
+                t.play()
+                started = false
             }
-            if (have < chunk) {
+            if (!started && ring.count() < profile.startSamples) {
+                Thread.sleep(2)
+                continue
+            }
+            if (!ring.take(out)) {
                 started = false
                 underruns++
                 continue
             }
-            ring.take(out, chunk)
-            if (t.write(out, 0, chunk) < 0) break
+            started = true
+            var offset = 0
+            while (offset < chunk) {
+                val written = t.write(out, offset, chunk - offset, AudioTrack.WRITE_BLOCKING)
+                if (written <= 0) return
+                offset += written
+            }
             val now = System.nanoTime()
             if (now - lastStatus > 500_000_000L) {
                 lastStatus = now
                 val ms = ring.count() * 1000L / (rate * ch)
-                status = "Streaming $rate Hz\nbuffer $ms ms · underruns $underruns"
+                val trackMs = t.bufferSizeInFrames * 1000L / rate
+                status = "Streaming $rate Hz\nbuffer $ms ms · AudioTrack $trackMs ms\nunderruns $underruns · overflows ${ring.overflowCount()}"
             }
         }
     }
